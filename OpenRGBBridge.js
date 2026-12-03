@@ -1,4 +1,29 @@
-import tcp from "@SignalRGB/tcp";
+// VERSION 3: In SignalRGB 2.5.86 ist "@SignalRGB/tcp" im Geraete-Kontext nicht verfuegbar
+// ("@SignalRGB/tcp#module unavailable"). Ein fester Import laesst dort das ganze Skript
+// scheitern. Darum: UDP (laeuft in beiden Kontexten, siehe andere 2.5.8x-Addons) fest
+// importieren, TCP nur im Dienst-Kontext nachladen. Das Geraet schickt seine Farben per
+// UDP an den Dienst (localhost), der Dienst reicht sie per TCP an OpenRGB weiter.
+import udp from "@SignalRGB/udp";
+
+let tcp = null;
+let tcpLoadState = "pending";
+try {
+	import("@SignalRGB/tcp").then(function (loaded) {
+		tcp = loaded ? (loaded.default || loaded) : null;
+		tcpLoadState = (tcp && typeof tcp.createSocket === "function") ? "ok" : "empty";
+	}, function (error) {
+		tcpLoadState = "error: " + String(error);
+	});
+} catch (error) {
+	tcpLoadState = "error: " + String(error);
+}
+
+function tcpReady() {
+	return !!(tcp && typeof tcp.createSocket === "function");
+}
+
+const RELAY_HOST = "127.0.0.1";
+const RELAY_PORT = 46748;
 
 export function Name() { return "OpenRGB Bridge"; }
 export function Version() { return "2.0.2"; }
@@ -144,8 +169,8 @@ export function Initialize() {
 		const stateKey = getRenderStateKey(controller);
 		renderStates[stateKey] = buildSignalRgbLayout(controller);
 		dbg("Layout gebaut fuer " + stateKey + ".");
-		ensureRenderClient(controller, logFromDevice);
-		dbg("Geraet Initialize() fertig.");
+		openDeviceRelaySocket();
+		dbg("Geraet Initialize() fertig (Farben gehen per UDP an den Dienst, Port " + RELAY_PORT + ").");
 	} catch (e) {
 		dbgError("Geraet Initialize()", e);
 		throw e;
@@ -167,19 +192,17 @@ export function Render() {
 
 function renderWithDebug() {
 	dbgOnce("render-" + (typeof controller !== "undefined" && controller ? controller.id : "?"), "Render() laeuft (erster Frame).");
-	const client = ensureRenderClient(controller, logFromDevice);
-	if (!client) {
-		return;
-	}
-
-	client.ensureConnected();
 
 	const stateKey = getRenderStateKey(controller);
 	const state = renderStates[stateKey] || buildSignalRgbLayout(controller);
 	renderStates[stateKey] = state;
 
-	if (client.isReady()) {
-		setCustomModesForState(client, state);
+	const now = Date.now();
+	// Jede Sekunde einmal alles neu senden, damit der Dienst nach einem
+	// Neuverbinden mit OpenRGB sofort wieder den aktuellen Stand hat.
+	const forceResend = !state.lastFullSendAt || now - state.lastFullSendAt > 1000;
+	if (forceResend) {
+		state.lastFullSendAt = now;
 	}
 
 	const frames = collectFrameColors(state);
@@ -188,10 +211,11 @@ function renderWithDebug() {
 		const signature = makeFrameSignature(frame.colors);
 		const signatureKey = String(frame.openrgbIndex);
 
-		if (signature !== state.lastFrameSignatures[signatureKey]) {
-			client.updateLeds(frame.openrgbIndex, frame.colors);
-			state.lastFrameSignatures[signatureKey] = signature;
-			dbgOnce("sent-" + signatureKey, "Erste Farben an OpenRGB-Geraet #" + signatureKey + " gesendet (verbunden: " + String(client.isReady()) + ").");
+		if (forceResend || signature !== state.lastFrameSignatures[signatureKey]) {
+			if (sendRelayFrame(frame.openrgbIndex, frame.colors)) {
+				state.lastFrameSignatures[signatureKey] = signature;
+				dbgOnce("sent-" + signatureKey, "Erste Farben an den Dienst gesendet (OpenRGB-Geraet #" + signatureKey + ", " + frame.colors.length + " LEDs).");
+			}
 		}
 	}
 	if (frames.length === 0) {
@@ -201,20 +225,60 @@ function renderWithDebug() {
 	device.pause(16);
 }
 
+// ---------------------------------------------------------------------------
+// Geraete-Seite des UDP-Relays
+// ---------------------------------------------------------------------------
+let deviceRelaySocket = null;
+
+function openDeviceRelaySocket() {
+	if (deviceRelaySocket) {
+		return deviceRelaySocket;
+	}
+	try {
+		deviceRelaySocket = udp.createSocket();
+		deviceRelaySocket.on("error", function (err, msg) {
+			dbg("UDP-Fehler (Geraet): " + String(msg || err));
+		});
+		try {
+			deviceRelaySocket.bind(0);
+		} catch (e) {
+			deviceRelaySocket.bind(RELAY_PORT + 1 + Math.floor(Math.random() * 200));
+		}
+		dbg("UDP-Socket fuer das Relay geoeffnet.");
+	} catch (e) {
+		dbgError("UDP-Socket oeffnen", e);
+		deviceRelaySocket = null;
+	}
+	return deviceRelaySocket;
+}
+
+function sendRelayFrame(openrgbIndex, colors) {
+	const sock = openDeviceRelaySocket();
+	if (!sock) {
+		return false;
+	}
+	try {
+		sock.write({ t: "f", i: Number(openrgbIndex), c: colors }, RELAY_HOST, RELAY_PORT);
+		return true;
+	} catch (e) {
+		const key = "relay-send-" + String(e);
+		if (!DEBUG_ONCE[key]) {
+			DEBUG_ONCE[key] = true;
+			dbgError("Senden an den Dienst", e);
+		}
+		return false;
+	}
+}
+
 export function Shutdown() {
 	const stateKey = getRenderStateKey(controller);
 	delete renderStates[stateKey];
 
-	if (!renderClient) {
-		return;
-	}
-
 	const rgb = hexToRgb(shutdownColor);
 	const devices = controller.devices || [controller];
 	for (let i = 0; i < devices.length; i++) {
-		renderClient.updateLeds(devices[i].openrgbIndex, fillColors(getControllerLedCount(devices[i]), rgb));
+		sendRelayFrame(devices[i].openrgbIndex, fillColors(getControllerLedCount(devices[i]), rgb));
 	}
-	closeRenderClientIfIdle();
 }
 
 export function DiscoveryService() {
@@ -256,6 +320,8 @@ export function DiscoveryService() {
 			", suppressController=" + typeof service.suppressController +
 			", controllers=" + typeof service.controllers +
 			", setTimeout=" + typeof setTimeout);
+		dbg("TCP-Modul Status beim Start: " + tcpLoadState);
+		this.startRelay();
 		this.connectSelectedDevices();
 		// A discovery service with no registered controller is not guaranteed to receive
 		// Update() ticks in SignalRGB 2.5.76. Start the initial SDK discovery here so a
@@ -266,7 +332,11 @@ export function DiscoveryService() {
 	};
 
 	this.Update = function () {
-		dbgOnce("service-update", "Dienst Update() tickt (erster Aufruf).");
+		dbgOnce("service-update", "Dienst Update() tickt (erster Aufruf). TCP-Modul: " + tcpLoadState);
+		if (this.relayClient) {
+			this.relayClient.checkRequestTimeouts();
+			this.relayClient.ensureConnected();
+		}
 		this.flushControllerSync();
 		if (this.client) {
 			this.client.checkRequestTimeouts();
@@ -291,6 +361,14 @@ export function DiscoveryService() {
 	this.refresh = function (host, port) {
 		host = normalizeHost(host);
 		port = normalizePort(port);
+		if (!tcpReady()) {
+			// TCP-Modul noch nicht nachgeladen: Update() versucht es in ein paar Sekunden erneut.
+			dbgOnce("refresh-wait-" + tcpLoadState, "Warte auf TCP-Modul (" + tcpLoadState + ")...");
+			this.needsScan = true;
+			this.busy = false;
+			this.lastAutoAttemptAt = 0;
+			return this.status;
+		}
 		const refreshId = ++this.refreshId;
 		this.busy = true;
 		this.lastAutoAttemptAt = Date.now();
@@ -754,6 +832,91 @@ export function DiscoveryService() {
 		return deviceId;
 	};
 
+	// -----------------------------------------------------------------------
+	// Dienst-Seite des UDP-Relays: empfaengt Farben vom Geraet, sendet per TCP.
+	// -----------------------------------------------------------------------
+	this.relaySock = null;
+	this.relayClient = null;
+	this.relayModeSet = {};
+
+	this.startRelay = function () {
+		if (this.relaySock) {
+			return;
+		}
+		try {
+			this.relaySock = udp.createSocket();
+			this.relaySock.on("message", this.onRelayMessage.bind(this));
+			this.relaySock.on("error", function (err, msg) {
+				dbg("UDP-Fehler (Dienst): " + String(msg || err));
+			});
+			this.relaySock.bind(RELAY_PORT);
+			dbg("Relay lauscht auf UDP-Port " + RELAY_PORT + ".");
+		} catch (e) {
+			dbgError("Relay starten", e);
+			this.relaySock = null;
+		}
+	};
+
+	this.ensureRelayClient = function () {
+		if (!tcpReady()) {
+			dbgOnce("relay-no-tcp-" + tcpLoadState, "Relay: TCP-Modul noch nicht bereit (" + tcpLoadState + ").");
+			return null;
+		}
+		if (!this.relayClient) {
+			const self = this;
+			this.relayModeSet = {};
+			this.relayClient = new OpenRGBClient({
+				host: normalizeHost(readSetting(HOST_SETTING, DEFAULT_HOST)),
+				port: readNumberSetting(PORT_SETTING, DEFAULT_PORT),
+				clientName: CLIENT_NAME + " (Relay)",
+				logger: logFromService,
+				onReady: function () {
+					self.relayModeSet = {};
+					dbg("Relay mit OpenRGB verbunden.");
+				},
+				onDisconnected: function () {
+					self.relayModeSet = {};
+				}
+			});
+			this.relayClient.connect();
+		}
+		return this.relayClient;
+	};
+
+	this.onRelayMessage = function (value) {
+		let message = value ? (value.data !== undefined ? value.data : value) : null;
+		if (typeof message === "string") {
+			try {
+				message = JSON.parse(message);
+			} catch (e) {
+				dbgOnce("relay-parse", "Relay: Nachricht nicht lesbar: " + String(message).substring(0, 80));
+				return;
+			}
+		}
+		if (!message || message.t !== "f" || !message.c) {
+			return;
+		}
+		const index = Number(message.i);
+		dbgOnce("relay-first-" + index, "Relay: erste Farben vom Geraet empfangen (OpenRGB-Geraet #" + index + ", " + message.c.length + " LEDs).");
+
+		const client = this.ensureRelayClient();
+		if (!client) {
+			return;
+		}
+		if (!client.isReady()) {
+			client.ensureConnected();
+			return;
+		}
+		if (!this.relayModeSet[index]) {
+			client.setCustomMode(index);
+			this.relayModeSet[index] = true;
+			dbg("Relay: OpenRGB-Geraet #" + index + " auf Direktsteuerung gestellt.");
+		}
+		if (client.updateLeds(index, message.c)) {
+			dbgOnce("relay-sent-" + index, "Relay: erste Farben an OpenRGB-Geraet #" + index + " geschickt. Leuchtet die Karte?");
+		}
+	};
+
 	this.setStatus = function (message) {
 		this.status = String(message || "");
 		this.persistUiState();
@@ -905,8 +1068,13 @@ class OpenRGBClient {
 			return;
 		}
 
-		if (!tcp || typeof tcp.createSocket !== "function") {
-			this.reportError("SignalRGB TCP module is unavailable. Please update SignalRGB or install a build that supports network TCP addons.");
+		if (!tcpReady()) {
+			if (tcpLoadState === "pending") {
+				// Modul wird noch nachgeladen - gleich nochmal versuchen.
+				this.nextConnectAt = Date.now() + 500;
+				return;
+			}
+			this.reportError("SignalRGB TCP module is unavailable (" + tcpLoadState + ").");
 			return;
 		}
 
