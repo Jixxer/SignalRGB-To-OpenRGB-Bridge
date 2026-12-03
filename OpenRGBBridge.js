@@ -5,21 +5,65 @@
 // UDP an den Dienst (localhost), der Dienst reicht sie per TCP an OpenRGB weiter.
 import udp from "@SignalRGB/udp";
 
+// Dynamisches import() kennt die Engine nicht (Version 3: "Expected token }").
+// Darum hier ohne Import: Wir suchen ein TCP-Objekt, das SignalRGB eventuell global
+// bereitstellt, und protokollieren, welche globalen Objekte es ueberhaupt gibt.
 let tcp = null;
 let tcpLoadState = "pending";
-try {
-	import("@SignalRGB/tcp").then(function (loaded) {
-		tcp = loaded ? (loaded.default || loaded) : null;
-		tcpLoadState = (tcp && typeof tcp.createSocket === "function") ? "ok" : "empty";
-	}, function (error) {
-		tcpLoadState = "error: " + String(error);
-	});
-} catch (error) {
-	tcpLoadState = "error: " + String(error);
+
+function findGlobalTcp() {
+	if (tcp) {
+		return tcp;
+	}
+	try {
+		const g = (typeof globalThis !== "undefined") ? globalThis : this;
+		const candidates = ["tcp", "Tcp", "TCP", "tcpSocket", "net"];
+		for (let i = 0; i < candidates.length; i++) {
+			const value = g ? g[candidates[i]] : undefined;
+			if (value && typeof value.createSocket === "function") {
+				tcp = value;
+				tcpLoadState = "ok (global " + candidates[i] + ")";
+				return tcp;
+			}
+		}
+		if (g) {
+			const names = Object.getOwnPropertyNames(g);
+			for (let i = 0; i < names.length; i++) {
+				let value;
+				try {
+					value = g[names[i]];
+				} catch (e) {
+					continue;
+				}
+				if (value && value !== udp && typeof value === "object" && typeof value.createSocket === "function") {
+					tcp = value;
+					tcpLoadState = "ok (global " + names[i] + ")";
+					return tcp;
+				}
+			}
+		}
+	} catch (e) {
+		tcpLoadState = "error: " + String(e);
+		return null;
+	}
+	tcpLoadState = "kein globales TCP-Objekt";
+	return null;
+}
+
+function describeGlobals() {
+	try {
+		const g = (typeof globalThis !== "undefined") ? globalThis : this;
+		const names = Object.getOwnPropertyNames(g).filter(function (name) {
+			return ["Object", "Function", "Array", "Number", "parseFloat", "parseInt", "Infinity", "NaN", "undefined", "Boolean", "String", "Symbol", "Date", "Promise", "RegExp", "Error", "JSON", "Math", "Intl", "ArrayBuffer", "Uint8Array", "Int8Array", "Uint16Array", "Int16Array", "Uint32Array", "Int32Array", "Float32Array", "Float64Array", "Uint8ClampedArray", "DataView", "Map", "Set", "WeakMap", "WeakSet", "Proxy", "Reflect", "BigInt", "escape", "unescape", "eval", "isFinite", "isNaN", "encodeURI", "decodeURI", "encodeURIComponent", "decodeURIComponent", "globalThis", "EvalError", "RangeError", "ReferenceError", "SyntaxError", "TypeError", "URIError", "Atomics", "SharedArrayBuffer"].indexOf(name) < 0;
+		});
+		return names.join(", ");
+	} catch (e) {
+		return "nicht lesbar: " + String(e);
+	}
 }
 
 function tcpReady() {
-	return !!(tcp && typeof tcp.createSocket === "function");
+	return !!findGlobalTcp();
 }
 
 const RELAY_HOST = "127.0.0.1";
@@ -161,6 +205,7 @@ function dbgDescribeController(c) {
 }
 
 export function Initialize() {
+	dbg("Geraet: udp=" + typeof udp + ", Globale Objekte: " + describeGlobals());
 	dbg("Geraet Initialize() gestartet. controller: " + (typeof controller === "undefined" ? "nicht definiert" : dbgDescribeController(controller)));
 	try {
 		device.setName(controller.name || "OpenRGB Device");
@@ -320,7 +365,8 @@ export function DiscoveryService() {
 			", suppressController=" + typeof service.suppressController +
 			", controllers=" + typeof service.controllers +
 			", setTimeout=" + typeof setTimeout);
-		dbg("TCP-Modul Status beim Start: " + tcpLoadState);
+		findGlobalTcp();
+		dbg("Dienst: udp=" + typeof udp + ", TCP: " + tcpLoadState + ", Globale Objekte: " + describeGlobals());
 		this.startRelay();
 		this.connectSelectedDevices();
 		// A discovery service with no registered controller is not guaranteed to receive
@@ -841,6 +887,11 @@ export function DiscoveryService() {
 
 	this.startRelay = function () {
 		if (this.relaySock) {
+			return;
+		}
+		if (!findGlobalTcp()) {
+			// Ohne TCP kann dieser Dienst nichts weiterleiten. Port fuer OpenRGBRelay.js freilassen.
+			dbg("Kein TCP im Bridge-Dienst - Weiterleitung uebernimmt (falls geladen) das Plugin 'OpenRGB Bridge Relay'.");
 			return;
 		}
 		try {
