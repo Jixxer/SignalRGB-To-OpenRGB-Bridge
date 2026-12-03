@@ -206,11 +206,15 @@ Item {
             var liveState = toStateObject(rawLive)
             if (liveState) {
                 if (asText(liveState.pollToken) === String(pollRevision)) {
+                    logDiagnostic("getUiState funktioniert (aktuelle Antwort).")
                     applyState(liveState)
                     return
                 }
+                logDiagnostic("getUiState liefert eine zwischengespeicherte Antwort (Token passt nicht). Status darin: " + asText(liveState.status).substring(0, 80))
                 staleState = liveState
-            } else if (rawLive !== undefined && rawLive !== null) {
+            } else if (rawLive === undefined || rawLive === null) {
+                logDiagnostic("getUiState liefert nichts (" + (rawLive === null ? "null" : "undefined") + ").")
+            } else {
                 logDiagnostic("getUiState liefert unerwarteten Typ: " + typeof rawLive)
             }
         } catch (e) {
@@ -238,6 +242,9 @@ Item {
             }
         } catch (e) {
             logDiagnostic("Controller-Liste nicht lesbar: " + String(e))
+        }
+        if (!haveStatusBus) {
+            logDiagnostic("Kein Status-Traeger unter den Controllern gefunden.")
         }
         if (haveStatusBus) {
             if (foundStatus !== "") {

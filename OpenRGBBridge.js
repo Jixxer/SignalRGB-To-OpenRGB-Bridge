@@ -79,16 +79,94 @@ let renderClient;
 let renderClientKey = "";
 let renderStates = {};
 
-export function Initialize() {
-	device.setName(controller.name || "OpenRGB Device");
-	device.setImageFromUrl(controller.image || ICON_URL);
+// ---------------------------------------------------------------------------
+// DIAGNOSE-VERSION: schreibt mit "[Debug]" markierte Zeilen in die Konsole.
+// Es wird nichts zusaetzlich an die Hardware gesendet.
+// ---------------------------------------------------------------------------
+const DEBUG_ONCE = {};
 
-	const stateKey = getRenderStateKey(controller);
-	renderStates[stateKey] = buildSignalRgbLayout(controller);
-	ensureRenderClient(controller, logFromDevice);
+function dbg(message) {
+	const text = "[Debug] " + message;
+	try {
+		if (typeof device !== "undefined" && device && typeof device.log === "function") {
+			device.log(text);
+			return;
+		}
+	} catch (e) {
+	}
+	try {
+		if (typeof service !== "undefined" && service && typeof service.log === "function") {
+			service.log(text);
+		}
+	} catch (e) {
+	}
+}
+
+function dbgOnce(key, message) {
+	if (DEBUG_ONCE[key]) {
+		return;
+	}
+	DEBUG_ONCE[key] = true;
+	dbg(message);
+}
+
+function dbgError(where, e) {
+	dbg(where + " FEHLER: " + String(e) + (e && e.stack ? " | Stack: " + String(e.stack).substring(0, 400) : ""));
+}
+
+function dbgDescribeController(c) {
+	if (c === undefined) {
+		return "undefined";
+	}
+	if (c === null) {
+		return "null";
+	}
+	let info = typeof c;
+	try {
+		info += " name=" + String(c.name) + " (" + typeof c.name + ")";
+		info += " id=" + String(c.id);
+		info += " leds=" + (c.leds && typeof c.leds.length === "number" ? c.leds.length : typeof c.leds);
+		info += " zones=" + (c.zones && typeof c.zones.length === "number" ? c.zones.length : typeof c.zones);
+		info += " updateWithValue=" + typeof c.updateWithValue;
+		info += " bridgeDeleted=" + String(c.bridgeDeleted);
+	} catch (e) {
+		info += " (Lesefehler: " + String(e) + ")";
+	}
+	return info;
+}
+
+export function Initialize() {
+	dbg("Geraet Initialize() gestartet. controller: " + (typeof controller === "undefined" ? "nicht definiert" : dbgDescribeController(controller)));
+	try {
+		device.setName(controller.name || "OpenRGB Device");
+		device.setImageFromUrl(controller.image || ICON_URL);
+
+		const stateKey = getRenderStateKey(controller);
+		renderStates[stateKey] = buildSignalRgbLayout(controller);
+		dbg("Layout gebaut fuer " + stateKey + ".");
+		ensureRenderClient(controller, logFromDevice);
+		dbg("Geraet Initialize() fertig.");
+	} catch (e) {
+		dbgError("Geraet Initialize()", e);
+		throw e;
+	}
 }
 
 export function Render() {
+	try {
+		renderWithDebug();
+	} catch (e) {
+		const key = "render-error-" + String(e);
+		if (!DEBUG_ONCE[key]) {
+			DEBUG_ONCE[key] = true;
+			dbgError("Render()", e);
+		}
+		throw e;
+	}
+}
+
+function renderWithDebug() {
+	dbgOnce("render-" + (typeof controller !== "undefined" && controller ? controller.id : "?"), "Render() laeuft (erster Frame).");
 	const client = ensureRenderClient(controller, logFromDevice);
 	if (!client) {
 		return;
@@ -113,7 +191,11 @@ export function Render() {
 		if (signature !== state.lastFrameSignatures[signatureKey]) {
 			client.updateLeds(frame.openrgbIndex, frame.colors);
 			state.lastFrameSignatures[signatureKey] = signature;
+			dbgOnce("sent-" + signatureKey, "Erste Farben an OpenRGB-Geraet #" + signatureKey + " gesendet (verbunden: " + String(client.isReady()) + ").");
 		}
+	}
+	if (frames.length === 0) {
+		dbgOnce("noframes-" + stateKey, "Render(): keine Frames fuer " + stateKey + " - Layout leer?");
 	}
 
 	device.pause(16);
@@ -166,6 +248,13 @@ export function DiscoveryService() {
 	this.lastAutoAttemptAt = 0;
 
 	this.Initialize = function () {
+		dbg("Dienst Initialize() gestartet. Funktionen: getController=" + typeof service.getController +
+			", addController=" + typeof service.addController +
+			", announceController=" + typeof service.announceController +
+			", removeController=" + typeof service.removeController +
+			", suppressController=" + typeof service.suppressController +
+			", controllers=" + typeof service.controllers +
+			", setTimeout=" + typeof setTimeout);
 		this.connectSelectedDevices();
 		// A discovery service with no registered controller is not guaranteed to receive
 		// Update() ticks in SignalRGB 2.5.76. Start the initial SDK discovery here so a
@@ -176,6 +265,7 @@ export function DiscoveryService() {
 	};
 
 	this.Update = function () {
+		dbgOnce("service-update", "Dienst Update() tickt (erster Aufruf).");
 		this.flushControllerSync();
 		if (this.client) {
 			this.client.checkRequestTimeouts();
@@ -525,7 +615,11 @@ export function DiscoveryService() {
 		this.controllersDirty = false;
 		this.syncingControllers = true;
 		try {
+			dbg("Geraete-Abgleich startet: " + (this.selectedDevices || []).length + " ausgewaehlt, " + this.getAllKnownDevices().length + " bekannt.");
 			this.syncControllers();
+			dbg("Geraete-Abgleich fertig. SignalRGB-Controller jetzt: " + ((service.controllers && service.controllers.length) || 0) + ".");
+		} catch (e) {
+			dbgError("Geraete-Abgleich", e);
 		} finally {
 			this.syncingControllers = false;
 		}
@@ -593,6 +687,7 @@ export function DiscoveryService() {
 
 		const deviceId = deviceData.deviceId;
 		let controller = service.getController(deviceId);
+		dbg("applyController: " + String(deviceData.name) + " (" + deviceId + ") aktiv=" + String(active) + ", vorhandener Controller: " + dbgDescribeController(controller));
 
 		if (!active) {
 			deviceData.bridgeDeleted = true;
@@ -614,6 +709,7 @@ export function DiscoveryService() {
 		if (isReusable) {
 			// Refresh metadata without re-announcing an already active device. Re-announcing
 			// spawns duplicate render contexts and makes streaming increasingly laggy.
+			dbg("  -> vorhandener Controller wird nur aktualisiert (nicht neu angemeldet).");
 			controller.updateWithValue(deviceData);
 			return deviceId;
 		}
@@ -629,8 +725,15 @@ export function DiscoveryService() {
 		}
 
 		controller = new OpenRGBController(deviceData);
-		service.addController(controller);
-		service.announceController(controller);
+		dbg("  -> neuer Controller: " + dbgDescribeController(controller));
+		try {
+			service.addController(controller);
+			dbg("  -> addController ok. getController liefert jetzt: " + dbgDescribeController(service.getController(deviceId)));
+			service.announceController(controller);
+			dbg("  -> announceController ok.");
+		} catch (e) {
+			dbgError("  -> Anmelden bei SignalRGB", e);
+		}
 
 		return deviceId;
 	};
