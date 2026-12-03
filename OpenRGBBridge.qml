@@ -26,17 +26,117 @@ Item {
         }
     }
 
-    function updateDeviceModels(json) {
-        json = String(json || "[]")
-        if (json === deviceCatalogJson) {
+    // ---------------------------------------------------------------------------
+    // Kompatibilitaets-Patch (SignalRGB 2.5.86):
+    // Manche SignalRGB-Versionen reichen Werte ueber die QML/JS-Bruecke als
+    // Funktion oder als fertiges Objekt durch statt als Text. Das Original hat
+    // daraus mit String() den Text "function() { [native code] }" gemacht, was
+    // zu "JSON.parse: Parse error" und einem dauerhaft grauen Knopf gefuehrt hat.
+    // Die Funktionen unten pruefen deshalb immer den Typ, bevor sie etwas nutzen.
+    // Es werden nur Anzeige-Daten gelesen; an die Hardware wird hier nichts gesendet.
+    // ---------------------------------------------------------------------------
+    property var loggedDiagnostics: ({})
+    property double busySince: 0
+    readonly property int busyWatchdogMs: 15000
+
+    function logDiagnostic(message) {
+        // Jede Meldung nur einmal loggen, damit die Konsole nicht vollaeuft.
+        if (loggedDiagnostics[message] === true) {
+            return
+        }
+        loggedDiagnostics[message] = true
+        logUi("[Patch] " + message)
+    }
+
+    // Macht aus einem JSON-Text oder einem Objekt ein Objekt. Alles andere -> null.
+    function toStateObject(value) {
+        if (value === undefined || value === null || typeof value === "function") {
+            return null
+        }
+        if (typeof value === "object") {
+            return value
+        }
+        var text = String(value)
+        if (text === "") {
+            return null
+        }
+        try {
+            var parsed = JSON.parse(text)
+            return (parsed && typeof parsed === "object") ? parsed : null
+        } catch (e) {
+            return null
+        }
+    }
+
+    // Nur echte Texte/Zahlen werden als Text uebernommen, Funktionen nicht.
+    function asText(value) {
+        if (typeof value === "string" || typeof value === "number") {
+            return String(value)
+        }
+        return ""
+    }
+
+    // Nur ein echtes true zaehlt als "beschaeftigt". Eine Funktion ist NICHT true.
+    function asBool(value) {
+        return value === true || value === "true" || value === 1
+    }
+
+    function setBusy(value) {
+        var now = Date.now()
+        if (!value) {
+            busy = false
+            busySince = 0
+            return
+        }
+        if (busySince === 0) {
+            busySince = now
+        }
+        // Sicherheitsnetz: haengt der Status laenger fest, Knopf trotzdem freigeben.
+        if (now - busySince > busyWatchdogMs) {
+            if (busy) {
+                logDiagnostic("Status 'beschaeftigt' haengt seit ueber " + (busyWatchdogMs / 1000) + " s fest - Knoepfe werden wieder freigegeben.")
+            }
+            busy = false
+            return
+        }
+        busy = true
+    }
+
+    function updateDeviceModels(input) {
+        if (input === undefined || input === null || typeof input === "function") {
             return
         }
 
-        var devices = []
-        try {
-            devices = JSON.parse(json)
-        } catch (e) {
-            logUi("Failed to parse OpenRGB Bridge device catalogue: " + String(e))
+        var devices = null
+        var json = ""
+        if (typeof input === "object") {
+            devices = input
+            try {
+                json = JSON.stringify(input)
+            } catch (e) {
+                json = ""
+            }
+        } else {
+            json = String(input)
+            if (json === "") {
+                json = "[]"
+            }
+            if (json === deviceCatalogJson) {
+                return
+            }
+            try {
+                devices = JSON.parse(json)
+            } catch (e) {
+                logDiagnostic("Geraeteliste nicht lesbar (" + String(e) + "). Anfang der Daten: " + json.substring(0, 60))
+                return
+            }
+        }
+
+        if (json !== "" && json === deviceCatalogJson) {
+            return
+        }
+        if (!devices || typeof devices.length !== "number") {
+            logDiagnostic("Geraeteliste hat unerwartetes Format (" + typeof devices + ") und wird ignoriert.")
             return
         }
 
@@ -44,21 +144,21 @@ Item {
         deletedDeviceModel.clear()
         for (var i = 0; i < devices.length; i++) {
             var item = devices[i] || {}
-            var deviceId = String(item.deviceId || "")
+            var deviceId = asText(item.deviceId)
             if (deviceId === "") {
                 continue
             }
 
             var row = {
                 "rowDeviceId": deviceId,
-                "rowName": String(item.name || "OpenRGB Device"),
-                "rowVendor": String(item.vendor || ""),
-                "rowOpenrgbIndex": Number(item.openrgbIndex || 0),
-                "rowLedCount": Number(item.ledCount || 0),
-                "rowZoneCount": Number(item.zoneCount || 0),
-                "rowIconSource": String(item.icon || item.image || "")
+                "rowName": asText(item.name) || "OpenRGB Device",
+                "rowVendor": asText(item.vendor),
+                "rowOpenrgbIndex": Number(item.openrgbIndex || 0) || 0,
+                "rowLedCount": Number(item.ledCount || 0) || 0,
+                "rowZoneCount": Number(item.zoneCount || 0) || 0,
+                "rowIconSource": asText(item.icon) || asText(item.image)
             }
-            if (item.bridgeDeleted) {
+            if (item.bridgeDeleted === true) {
                 deletedDeviceModel.append(row)
             } else {
                 activeDeviceModel.append(row)
@@ -70,39 +170,54 @@ Item {
         deletedCount = deletedDeviceModel.count
     }
 
+    function applyState(state) {
+        var status = asText(state.status)
+        if (status !== "") {
+            statusText = status
+        }
+        updateDeviceModels(state.devicesJson)
+        setBusy(asBool(state.busy))
+    }
+
     // Poll a cache-busted, atomic state snapshot. The stable status carrier below is
     // only a compatibility fallback and is never removed/re-added by the service.
     function refreshTransientState() {
         pollRevision++
-        // SignalRGB can cache return values from discovery methods across the QML/JS
-        // bridge. The service setting is an atomic, thread-safe state bus updated by
-        // TCP callbacks without mutating SignalRGB's controller model.
+
+        // 1) Einstellungs-Speicher (vom Addon nach jeder Aenderung geschrieben).
         try {
-            var persistedState = JSON.parse(String(service.getSetting("General", "UiState") || "{}"))
-            if (Number(persistedState.revision || 0) > 0) {
-                if (String(persistedState.status || "") !== "") {
-                    statusText = String(persistedState.status)
-                }
-                updateDeviceModels(String(persistedState.devicesJson || "[]"))
-                busy = !!persistedState.busy
+            var rawSetting = service.getSetting("General", "UiState")
+            var persistedState = toStateObject(rawSetting)
+            if (persistedState && Number(persistedState.revision || 0) > 0) {
+                applyState(persistedState)
                 return
             }
-        } catch (e) {
-        }
-
-        try {
-            var liveState = JSON.parse(String(discovery.getUiState(pollRevision) || "{}"))
-            if (String(liveState.pollToken || "") === String(pollRevision)) {
-                if (String(liveState.status || "") !== "") {
-                    statusText = String(liveState.status)
-                }
-                updateDeviceModels(String(liveState.devicesJson || "[]"))
-                busy = !!liveState.busy
-                return
+            if (rawSetting !== undefined && rawSetting !== null && rawSetting !== "" && !persistedState) {
+                logDiagnostic("UiState-Einstellung hat unerwarteten Typ: " + typeof rawSetting)
             }
         } catch (e) {
+            logDiagnostic("UiState-Einstellung nicht lesbar: " + String(e))
         }
 
+        // 2) Live-Abfrage beim Addon.
+        var staleState = null
+        try {
+            var rawLive = discovery.getUiState(pollRevision)
+            var liveState = toStateObject(rawLive)
+            if (liveState) {
+                if (asText(liveState.pollToken) === String(pollRevision)) {
+                    applyState(liveState)
+                    return
+                }
+                staleState = liveState
+            } else if (rawLive !== undefined && rawLive !== null) {
+                logDiagnostic("getUiState liefert unerwarteten Typ: " + typeof rawLive)
+            }
+        } catch (e) {
+            logDiagnostic("getUiState nicht aufrufbar: " + String(e))
+        }
+
+        // 3) Status-Traeger unter den Controllern - nur mit echten Werten, keine Funktionen.
         var foundStatus = ""
         var foundDeviceCatalog = ""
         var haveStatusBus = false
@@ -114,29 +229,41 @@ Item {
                 if (!obj) {
                     continue
                 }
-                if (String(obj.id || "") === statusControllerId || obj.bridgeStatusBus) {
+                if (asText(obj.id) === statusControllerId || obj.bridgeStatusBus === true) {
                     haveStatusBus = true
-                    foundStatus = String(obj.bridgeStatus || "")
-                    foundDeviceCatalog = String(obj.bridgeDevicesJson || "[]")
-                    statusBusBusy = !!obj.bridgeBusy
+                    foundStatus = asText(obj.bridgeStatus)
+                    foundDeviceCatalog = asText(obj.bridgeDevicesJson)
+                    statusBusBusy = asBool(obj.bridgeBusy)
                 }
             }
         } catch (e) {
-            busy = readBusy()
-            return
-        }
-        if (foundStatus !== "") {
-            statusText = foundStatus
+            logDiagnostic("Controller-Liste nicht lesbar: " + String(e))
         }
         if (haveStatusBus) {
-            updateDeviceModels(foundDeviceCatalog)
+            if (foundStatus !== "") {
+                statusText = foundStatus
+            }
+            if (foundDeviceCatalog !== "") {
+                updateDeviceModels(foundDeviceCatalog)
+            }
+            setBusy(statusBusBusy)
+            return
         }
-        busy = haveStatusBus ? statusBusBusy : readBusy()
+
+        // 4) Letzter Ausweg: lieber einen etwas aelteren Stand anzeigen als gar keinen.
+        if (staleState) {
+            var staleStatus = asText(staleState.status)
+            if (staleStatus !== "") {
+                statusText = staleStatus
+            }
+            updateDeviceModels(staleState.devicesJson)
+        }
+        setBusy(readBusy())
     }
 
     function readBusy() {
         try {
-            return !!discovery.isBusy()
+            return asBool(discovery.isBusy())
         } catch (e) {
             return false
         }
