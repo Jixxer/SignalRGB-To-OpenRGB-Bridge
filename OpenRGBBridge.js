@@ -248,7 +248,8 @@ export function DiscoveryService() {
 	this.lastAutoAttemptAt = 0;
 
 	this.Initialize = function () {
-		dbg("Dienst Initialize() gestartet. Funktionen: getController=" + typeof service.getController +
+		dbg("Dienst Initialize() gestartet (Debug-Version 2: Daten-Controller). Funktionen: getController=" + typeof service.getController +
+			", updateController=" + typeof service.updateController +
 			", addController=" + typeof service.addController +
 			", announceController=" + typeof service.announceController +
 			", removeController=" + typeof service.removeController +
@@ -685,6 +686,14 @@ export function DiscoveryService() {
 			return "";
 		}
 
+		// SICHERHEIT (Debug): Vorerst nur Grafikkarten (OpenRGB-Typ 2) durchreichen.
+		// Wooting und Mainboard steuert SignalRGB schon direkt; doppelte Ansteuerung,
+		// besonders ueber den SMBus des Mainboards, wollen wir vermeiden.
+		if (active && Number(deviceData.type) !== 2) {
+			dbg("applyController: " + String(deviceData.name) + " uebersprungen (Typ " + String(deviceData.type) + ", keine Grafikkarte).");
+			active = false;
+		}
+
 		const deviceId = deviceData.deviceId;
 		let controller = service.getController(deviceId);
 		dbg("applyController: " + String(deviceData.name) + " (" + deviceId + ") aktiv=" + String(active) + ", vorhandener Controller: " + dbgDescribeController(controller));
@@ -703,14 +712,21 @@ export function DiscoveryService() {
 
 		deviceData.bridgeDeleted = false;
 		const isReusable = controller !== undefined &&
-			typeof controller.updateWithValue === "function" &&
+			controller !== null &&
 			!controller.bridgeDeleted;
 
 		if (isReusable) {
 			// Refresh metadata without re-announcing an already active device. Re-announcing
 			// spawns duplicate render contexts and makes streaming increasingly laggy.
 			dbg("  -> vorhandener Controller wird nur aktualisiert (nicht neu angemeldet).");
-			controller.updateWithValue(deviceData);
+			try {
+				copyPlainFields(controller, makePlainController(deviceData));
+				if (typeof service.updateController === "function") {
+					service.updateController(controller);
+				}
+			} catch (e) {
+				dbgError("  -> Aktualisieren", e);
+			}
 			return deviceId;
 		}
 
@@ -724,8 +740,8 @@ export function DiscoveryService() {
 			service.removeController(controller);
 		}
 
-		controller = new OpenRGBController(deviceData);
-		dbg("  -> neuer Controller: " + dbgDescribeController(controller));
+		controller = makePlainController(deviceData);
+		dbg("  -> neuer Controller (reine Daten): " + dbgDescribeController(controller) + ", Felder: " + Object.keys(controller).join(","));
 		try {
 			service.addController(controller);
 			dbg("  -> addController ok. getController liefert jetzt: " + dbgDescribeController(service.getController(deviceId)));
@@ -765,6 +781,38 @@ export function DiscoveryService() {
 		}
 		this.persistUiState();
 	};
+}
+
+// VERSUCH 2 (Debug): SignalRGB 2.5.86 reicht Objekte offenbar ueber einen Proxy
+// zwischen Threads weiter. Klassen-Instanzen mit Methoden kommen dabei womoeglich
+// nicht an, und das Geraet startet nie (leere "Thirdparty Plugin"-Huelle).
+// Funktionierende Addons melden reine Daten-Objekte an. Das machen wir hier auch:
+// gleiche Felder wie OpenRGBController, aber ohne Methoden (JSON-Kopie).
+function makePlainController(deviceData) {
+	const source = new OpenRGBController(deviceData);
+	const plain = {};
+	const keys = Object.keys(source);
+	for (let i = 0; i < keys.length; i++) {
+		const value = source[keys[i]];
+		if (typeof value === "function" || value === undefined) {
+			continue;
+		}
+		plain[keys[i]] = value;
+	}
+	try {
+		return JSON.parse(JSON.stringify(plain));
+	} catch (e) {
+		dbgError("makePlainController", e);
+		return plain;
+	}
+}
+
+function copyPlainFields(target, plain) {
+	const keys = Object.keys(plain);
+	for (let i = 0; i < keys.length; i++) {
+		target[keys[i]] = plain[keys[i]];
+	}
+	return target;
 }
 
 class OpenRGBController {
